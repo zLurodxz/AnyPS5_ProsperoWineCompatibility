@@ -865,13 +865,13 @@ void ReportBacktrace(const char* what, bool reportThreads) {
 
 void AbortSignalHandler(int) {
     const bool deadlineArmed = BeginAbortReport();
-    ReportBacktrace("abort() (SIGABRT)", true);
+    ReportBacktrace("abort() (SIGABRT)", std::getenv("APS5_CRASH_ALL_THREADS") != nullptr);
     LibcRunFailureReports_nid_no_patch();
     if (deadlineArmed) EndAbortReport();
 }
 
 void InvalidParameterHandler(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, std::uintptr_t) {
-    ReportBacktrace("UCRT invalid parameter", true);
+    ReportBacktrace("UCRT invalid parameter", std::getenv("APS5_CRASH_ALL_THREADS") != nullptr);
     LibcRunFailureReports_nid_no_patch();
 }
 
