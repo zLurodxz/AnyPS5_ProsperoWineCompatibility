@@ -26,6 +26,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -167,12 +168,60 @@ public:
     }
 
     bool Contains(const void* pointer, std::size_t bytes) const {
-        return Within(_base, _end, pointer, bytes) || InMapperWindow(pointer, bytes);
+#ifdef _WIN32
+        if (InLazyWindow(pointer, bytes)) return true;
+#endif
+        return Within(_base, _end, pointer, bytes) || InMapperWindow(pointer, bytes) || Within(_agcBase, _agcEnd, pointer, bytes);
     }
 
     bool InUserWindow(const void* pointer, std::size_t bytes) const {
         return Within(_base, _end, pointer, bytes);
     }
+
+#ifdef _WIN32
+    // Huge reservations only claim addresses; host placeholders are created chunk by chunk on first use.
+    static constexpr std::size_t LazyThreshold = std::size_t{64} << 30;
+    static constexpr std::size_t LazyChunk = std::size_t{64} << 20;
+
+    bool InLazyWindow(const void* pointer, std::size_t bytes) const {
+        return Within(_lazyBase, _lazyEnd, pointer, bytes);
+    }
+
+    std::pair<std::uintptr_t, std::uintptr_t> LazyWindow() const { return {_lazyBase, _lazyEnd}; }
+
+    void Materialize(const void* pointer, std::size_t bytes) {
+        if (bytes == 0 || !InLazyWindow(pointer, bytes)) return;
+        const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+        std::lock_guard lock(_lazyLock);
+        for (auto chunk = _lazyBase + (start - _lazyBase) / LazyChunk * LazyChunk; chunk < start + bytes; chunk += LazyChunk) {
+            if (_lazyChunks.count(chunk) != 0) continue;
+            const auto size = static_cast<std::size_t>(std::min<std::uintptr_t>(LazyChunk, _lazyEnd - chunk));
+            if (WindowsMappings::Get().Reserve(reinterpret_cast<void*>(chunk), size) == nullptr) {
+                const auto error = GetLastError();
+                std::fprintf(stderr, "guest arena: bloco preguicoso 0x%llx+0x%zx falhou, erro %lu (pedido 0x%llx+0x%zx)\n",
+                    static_cast<unsigned long long>(chunk), size, static_cast<unsigned long>(error),
+                    static_cast<unsigned long long>(start), bytes);
+                throw std::system_error(static_cast<int>(error), std::system_category(), "reserve a lazy guest chunk");
+            }
+            _lazyChunks.insert(chunk);
+            std::fprintf(stderr, "guest arena: bloco preguicoso 0x%llx+0x%zx reservado (%zu no total)\n",
+                static_cast<unsigned long long>(chunk), size, _lazyChunks.size());
+        }
+    }
+
+    std::vector<std::pair<std::uintptr_t, std::size_t>> MaterializedPieces(const void* pointer, std::size_t bytes) {
+        const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+        const auto end = start + bytes;
+        std::vector<std::pair<std::uintptr_t, std::size_t>> pieces;
+        std::lock_guard lock(_lazyLock);
+        for (auto it = _lazyChunks.lower_bound(_lazyBase + (start - _lazyBase) / LazyChunk * LazyChunk); it != _lazyChunks.end() && *it < end; ++it) {
+            const auto first = std::max(start, *it);
+            const auto last = std::min({end, *it + LazyChunk, _lazyEnd});
+            if (first < last) pieces.emplace_back(first, static_cast<std::size_t>(last - first));
+        }
+        return pieces;
+    }
+#endif
 
     bool InMapperWindow(const void* pointer, std::size_t bytes) const {
         return Within(_mapperBase, _mapperEnd, pointer, bytes);
@@ -202,6 +251,9 @@ public:
     void* AllocateFromHint(std::uintptr_t hint, std::size_t bytes, std::size_t alignment) {
         RequireAllocatable(alignment);
         std::lock_guard lock(_lock);
+#ifdef _WIN32
+        if (bytes >= LazyThreshold) return ClaimLazyLocked(hint, bytes, alignment);
+#endif
         auto candidate = hint >= _end ? 0 : InsideSealedRegion(hint) ? HighestFreeLocked(bytes, alignment, hint) : FindAtOrAbove(hint, bytes, alignment);
         if (candidate == 0 && hint > _base) candidate = FindAtOrAbove(hint < DefaultAllocationStart ? _base : DefaultAllocationStart, bytes, alignment);
         return Claim(candidate, bytes);
@@ -329,22 +381,60 @@ private:
         SYSTEM_INFO system{};
         GetSystemInfo(&system);
         const std::uintptr_t granularity = system.dwAllocationGranularity;
-        const std::uintptr_t end = ApplicationAreaEnd;
-        std::uint32_t retries = 0;
+        // Wine keeps a protection table for every reserved page; the PS5 runs out of memory near 1 TiB.
+        const std::uintptr_t end = std::min<std::uintptr_t>(ApplicationAreaEnd, 0x600000000ull);
+        const auto agc = GuestArena::AgcDriverMemoryAddress;
+        if (agc >= end && WindowsMappings::Get().Reserve(reinterpret_cast<void*>(agc), GuestArena::AgcDriverMemoryBytes) != nullptr) {
+            _agcBase = agc;
+            _agcEnd = agc + GuestArena::AgcDriverMemoryBytes;
+        }
+        // Wine on PS5 may report a region as free although console modules live inside it,
+        // so a refused reservation is split and only the refused granules become holes.
+        constexpr std::size_t MaxRefusedBytes = std::size_t{2} << 30;
+        constexpr std::size_t MaxSkipBytes = std::size_t{16} << 20;
+        std::size_t refusedBytes = 0;
+        const auto addHole = [this](std::uintptr_t begin, std::uintptr_t stop) {
+            if (!_holes.empty() && _holes.back().second == begin) _holes.back().second = stop;
+            else _holes.emplace_back(begin, stop);
+        };
         for (std::uintptr_t cursor = ArenaStart; cursor < end;) {
             MEMORY_BASIC_INFORMATION info{};
             if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "query the guest arena range");
             const auto regionEnd = std::min(end, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
             const auto first = info.State == MEM_FREE ? std::min(regionEnd, alignUp(cursor, granularity)) : regionEnd;
             const auto last = std::max(first, regionEnd & ~(granularity - 1));
-            if (first < last && WindowsMappings::Get().Reserve(reinterpret_cast<void*>(first), last - first) == nullptr) {
-                const auto error = GetLastError();
-                if (error == ERROR_INVALID_ADDRESS && ++retries < 64u) continue;
-                throw std::system_error(static_cast<int>(error), std::system_category(), "reserve the guest arena range");
+            if (cursor < first) addHole(cursor, first);
+            std::size_t skip = granularity;
+            for (std::uintptr_t position = first; position < last;) {
+                std::size_t piece = last - position;
+                while (WindowsMappings::Get().Reserve(reinterpret_cast<void*>(position), piece) == nullptr) {
+                    const auto error = GetLastError();
+                    if (error != ERROR_INVALID_ADDRESS) {
+                        std::fprintf(stderr, "guest arena: reserve 0x%llx+0x%llx falhou, erro %lu\n",
+                            static_cast<unsigned long long>(position),
+                            static_cast<unsigned long long>(piece),
+                            static_cast<unsigned long>(error));
+                        throw std::system_error(static_cast<int>(error), std::system_category(), "reserve the guest arena range");
+                    }
+                    if (piece <= granularity) {
+                        piece = 0;
+                        break;
+                    }
+                    piece = alignUp(piece / 2, granularity);
+                }
+                if (piece != 0) {
+                    position += piece;
+                    skip = granularity;
+                    continue;
+                }
+                const std::size_t step = std::min(skip, static_cast<std::size_t>(last - position));
+                refusedBytes += step;
+                if (refusedBytes > MaxRefusedBytes) throw std::system_error(ERROR_INVALID_ADDRESS, std::system_category(), "reserve the guest arena range: too much refused v3");
+                addHole(position, position + step);
+                position += step;
+                skip = std::min(skip * 2, MaxSkipBytes);
             }
-            retries = 0;
-            if (cursor < first) _holes.emplace_back(cursor, first);
-            if (last < regionEnd) _holes.emplace_back(last, regionEnd);
+            if (last < regionEnd) addHole(last, regionEnd);
             cursor = regionEnd;
         }
         _hostRegions = _holes;
@@ -354,8 +444,8 @@ private:
         for (const auto& [holeStart, holeEnd] : _holes) _used.emplace(holeStart, holeEnd);
         _base = ArenaStart;
         _end = end;
-        const bool mapperReserved = WindowsMappings::Get().Reserve(reinterpret_cast<void*>(MapperWindowStart), MapperWindowBytes) != nullptr;
-        RecordMapperWindow(mapperReserved, mapperReserved ? 0 : static_cast<int>(GetLastError()));
+        // The 512 GiB mapper window is not reserved for the same reason.
+        RecordMapperWindow(false, static_cast<int>(ERROR_NOT_ENOUGH_MEMORY));
 #endif
     }
 
@@ -548,8 +638,36 @@ private:
         return candidate;
     }
 
+#ifdef _WIN32
+    void* ClaimLazyLocked(std::uintptr_t hint, std::size_t bytes, std::size_t alignment) {
+        constexpr std::uintptr_t Step = std::uintptr_t{4} << 30;
+        constexpr std::size_t FreeAtStart = std::size_t{16} << 30;
+        const auto align = std::max(alignment, LazyChunk);
+        if (_lazyBase == 0) {
+            for (auto base = alignUp(std::max(hint, SystemReservedEnd), align);
+                 base < ApplicationAreaEnd && bytes <= ApplicationAreaEnd - base; base = alignUp(base + Step, align)) {
+                MEMORY_BASIC_INFORMATION info{};
+                if (VirtualQuery(reinterpret_cast<const void*>(base), &info, sizeof(info)) == 0) break;
+                const auto freeEnd = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
+                if (info.State != MEM_FREE || freeEnd - base < FreeAtStart) continue;
+                _lazyBase = base;
+                _lazyEnd = base + bytes;
+                _used.emplace(base, base + bytes);
+                std::fprintf(stderr, "guest arena: janela preguicosa 0x%llx+0x%zx\n", static_cast<unsigned long long>(base), bytes);
+                return reinterpret_cast<void*>(base);
+            }
+        }
+        std::fprintf(stderr, "guest arena: sem janela preguicosa para 0x%zx, hint 0x%llx\n", bytes, static_cast<unsigned long long>(hint));
+        throw std::runtime_error("guest address space arena exhausted (lazy window)");
+    }
+#endif
+
     void* Claim(std::uintptr_t candidate, std::size_t bytes) {
-        if (candidate == 0) throw std::runtime_error("guest address space arena exhausted");
+        if (candidate == 0) {
+			std::fprintf(stderr, "guest arena: esgotada, pedido 0x%llx, teto 0x%llx\n",
+				static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(_end));
+			throw std::runtime_error("guest address space arena exhausted");
+		}
         _used.emplace(candidate, candidate + bytes);
         return reinterpret_cast<void*>(candidate);
     }
@@ -562,6 +680,14 @@ private:
     std::uintptr_t _occupiedPrefixEnd = ArenaStart;
     std::uintptr_t _occupiedDefaultPrefixEnd = DefaultAllocationStart;
     bool _writeWatched = false;
+    std::uintptr_t _agcBase = 0;
+    std::uintptr_t _agcEnd = 0;
+#ifdef _WIN32
+    std::uintptr_t _lazyBase = 0;
+    std::uintptr_t _lazyEnd = 0;
+    std::mutex _lazyLock;
+    std::set<std::uintptr_t> _lazyChunks;
+#endif
 
 public:
     std::uintptr_t Base() const { return _base; }
@@ -675,6 +801,9 @@ void GuestArenaRequireMapperAccess_nid_no_patch(const void* pointer, std::size_t
 bool GuestArenaFixedTarget_nid_no_patch(const void* pointer, std::size_t bytes) {
     GuestArenaRequireMapperAccess_nid_no_patch(pointer, bytes);
     const auto& arena = Arena::Get();
+#ifdef _WIN32
+    if (arena.InLazyWindow(pointer, bytes)) return true;
+#endif
     return arena.InUserWindow(pointer, bytes) || (mapperAccessDepth != 0 && arena.InMapperWindow(pointer, bytes));
 }
 
@@ -1005,16 +1134,21 @@ void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t byt
     const auto requestEnd = bytes > std::numeric_limits<std::uintptr_t>::max() - address ? std::numeric_limits<std::uintptr_t>::max() : address + bytes;
     const auto begin = arena.Available() ? std::max(address, arena.Base()) : requestEnd;
     const auto end = arena.Available() ? std::min(requestEnd, arenaEnd) : requestEnd;
-    for (auto cursor = begin; cursor < end;) {
-        MEMORY_BASIC_INFORMATION memory{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory))
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "guest arena protection query failed");
-        const auto stop = std::min(end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
-        DWORD previous = 0;
-        if (memory.State == MEM_COMMIT && memory.Type == MEM_PRIVATE && !VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, protection, &previous))
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "guest arena protection failed");
-        cursor = stop;
-    }
+    const auto apply = [protection](std::uintptr_t first, std::uintptr_t last) {
+        for (auto cursor = first; cursor < last;) {
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory))
+                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "guest arena protection query failed");
+            const auto stop = std::min(last, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+            DWORD previous = 0;
+            if (memory.State == MEM_COMMIT && memory.Type == MEM_PRIVATE && !VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, protection, &previous))
+                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "guest arena protection failed");
+            cursor = stop;
+        }
+    };
+    apply(begin, end);
+    const auto [lazyBase, lazyEnd] = arena.LazyWindow();
+    apply(std::max(address, lazyBase), std::min(requestEnd, lazyEnd));
     noteAccess(reinterpret_cast<const void*>(address), bytes);
 }
 
@@ -1161,6 +1295,17 @@ private:
 }
 
 void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_t protection, std::size_t granule) {
+    constexpr std::uintptr_t HostPage = 0x4000;
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    if (((begin | bytes | granule) & (HostPage - 1)) != 0) {
+        std::fprintf(stderr, "guest arena: commit desalinhado 0x%llx+0x%zx granule 0x%zx prot 0x%x\n",
+            static_cast<unsigned long long>(begin), bytes, granule, static_cast<unsigned>(protection));
+        const auto first = begin & ~(HostPage - 1);
+        const auto last = (begin + bytes + HostPage - 1) & ~(HostPage - 1);
+        pointer = reinterpret_cast<void*>(first);
+        bytes = last - first;
+        granule = (granule + HostPage - 1) & ~(HostPage - 1);
+    }
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("commit", pointer, bytes);
     if (bytes != 0 && Arena::Get().OverlapsHostRegion(reinterpret_cast<std::uintptr_t>(pointer), bytes)) {
         char message[160];
@@ -1168,6 +1313,7 @@ void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pointer)), bytes);
         throw std::runtime_error(message);
     }
+    Arena::Get().Materialize(pointer, bytes);
     const TrapFence fence(pointer, bytes);
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     const auto created = WindowsMappings::Get().Commit(pointer, bytes, protection, granule, Arena::Get().WriteWatched());
@@ -1180,11 +1326,16 @@ void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_
 void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("reset", pointer, bytes);
     const TrapFence fence(pointer, bytes);
+    if (Arena::Get().InLazyWindow(pointer, bytes)) {
+        for (const auto& [address, size] : Arena::Get().MaterializedPieces(pointer, bytes)) WindowsMappings::Get().Reset(reinterpret_cast<void*>(address), size);
+        return;
+    }
     WindowsMappings::Get().Reset(pointer, bytes);
 }
 
 void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("shared mapping", pointer, bytes);
+    Arena::Get().Materialize(pointer, bytes);
     const TrapFence fence(pointer, bytes);
     const SectionTrapFence sectionFence(section, offset, bytes);
     WindowsMappings::Get().Map(pointer, bytes, section, offset, protection, Arena::Get().WriteWatched(), false);
@@ -1193,6 +1344,7 @@ void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, 
 
 void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("zero page mapping", pointer, bytes);
+    Arena::Get().Materialize(pointer, bytes);
     const TrapFence fence(pointer, bytes);
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     WindowsMappings::Get().MapZero(pointer, bytes);
@@ -1202,6 +1354,7 @@ void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes) {
 
 void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("direct memory mapping", pointer, bytes);
+    Arena::Get().Materialize(pointer, bytes);
     const TrapFence fence(pointer, bytes);
     const SectionTrapFence sectionFence(section, offset, bytes);
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -1226,6 +1379,7 @@ void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* sec
 
 void GuestArenaMapFile_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, std::uint32_t viewProtection, std::size_t sectionBytes) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("file mapping", pointer, bytes);
+    Arena::Get().Materialize(pointer, bytes);
     const TrapFence fence(pointer, bytes);
     const SectionTrapFence sectionFence(section, offset, bytes);
     WindowsMappings::Get().Map(pointer, bytes, section, offset, protection, Arena::Get().WriteWatched(), false, viewProtection, sectionBytes);

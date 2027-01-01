@@ -4428,6 +4428,7 @@ int APS5_VABI sceNetResolverStartNtoaMultipleRecordsEx(int rid, const char* host
     int retry, int flags) {
     (void)timeout;
     (void)retry;
+	flags &= ~0x2000000; // teste: ignora a flag ainda desconhecida
     return lookup_records(rid, hostname, info, flags, 0, __func__);
 }
 

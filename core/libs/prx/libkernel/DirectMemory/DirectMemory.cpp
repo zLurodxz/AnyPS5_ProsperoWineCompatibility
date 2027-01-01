@@ -2617,7 +2617,7 @@ static bool IsUnbackedReservationRange([[maybe_unused]] const GuestAllocations::
     for (auto cursor = start; cursor < end;) {
         MEMORY_BASIC_INFORMATION memory{};
         if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) ||
-            memory.State != MEM_RESERVE)
+            (memory.State != MEM_RESERVE && !(memory.State == MEM_FREE && GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(cursor), 1))))
             return false;
         const auto regionEnd = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
         if (regionEnd <= cursor) return false;

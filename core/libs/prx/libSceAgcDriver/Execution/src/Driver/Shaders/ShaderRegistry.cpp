@@ -1234,7 +1234,7 @@ void ReportTableCallSplit(std::uint64_t address, const ShaderRecompiler::RdnaPro
     std::fprintf(stderr, "[gpu] compute shader 0x%llx: its table call at program counter 0x%x cannot run its callees as their own pipelines: %s\n", static_cast<unsigned long long>(address), call.programCounter, refusal.c_str());
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
 std::optional<std::vector<std::uint32_t>> RetargetDriverBlockPointers(std::span<const std::uint32_t> code, const ShaderRecompiler::RdnaProgram& program, const std::vector<ShaderRecompiler::TableCall>& calls) {
     std::vector<std::uint32_t> words(code.begin(), code.end());
     bool retargeted = false;
@@ -1320,7 +1320,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
         found->program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code);
         found->calls = ShaderRecompiler::FindUserDataCalls(found->program, swappc);
         found->tableCalls = ShaderRecompiler::FindTableCalls(found->program, swappc);
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
         const auto patched = RetargetDriverBlockPointers(code, found->program, found->tableCalls);
         if (patched) {
             found->code = std::make_shared<const std::vector<std::uint32_t>>(std::move(*patched));
@@ -1554,7 +1554,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     const bool multiple = site->mergeable;
     if (!site->call.has_value() && !multiple) return nullptr;
     const auto& readCall = multiple ? site->calls.front() : *site->call;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
     if (readCall.constantPointer && DriverDetail::RetargetPs5DriverMemory(*readCall.constantPointer) != *readCall.constantPointer) return nullptr;
 #endif
     if (beforeRead) beforeRead();

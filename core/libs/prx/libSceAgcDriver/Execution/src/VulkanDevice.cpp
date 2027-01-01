@@ -327,7 +327,7 @@ constexpr const char* VulkanLoaderName = "libvulkan.1.dylib";
 constexpr const char* VulkanLoaderName = "libvulkan.so.1";
 #endif
 
-void HoldVulkanDriversResident() {
+[[maybe_unused]] void HoldVulkanDriversResident() {
     static VkInstance resident = VK_NULL_HANDLE;
     if (resident != VK_NULL_HANDLE) return;
     void* const library = SDL_LoadObject(VulkanLoaderName);
@@ -1955,7 +1955,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     struct LoaderUnlock {
         ~LoaderUnlock() { AgcDriverUnlockVulkanLoader_nid_postfix(); }
     } loaderUnlock;
+#ifndef _WIN32
+    // Skipped on Windows as a test: under Playden the driver instance found no physical device.
     HoldVulkanDriversResident();
+#endif
     VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     application.pApplicationName = "AnyPS5 libSceAgcDriver";
     application.apiVersion = VK_API_VERSION_1_1;
@@ -2023,10 +2026,22 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         APS5_LOG_OUT("Vulkan surface created surface=%p window=%p", reinterpret_cast<void*>(state->surface), state->window);
     }
     state->deviceProc = state->InstanceFunction<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
-    const auto enumerate = state->InstanceFunction<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
+    auto enumerate = state->InstanceFunction<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
     std::uint32_t count = 0;
     check(enumerate(state->instance, &count, nullptr), "vkEnumeratePhysicalDevices");
     APS5_LOG_OUT("Physical device count=%u", count);
+#ifdef _WIN32
+    if (count == 0 && window == nullptr) {
+        state->InstanceFunction<PFN_vkDestroyInstance>("vkDestroyInstance")(state->instance, nullptr);
+        state->instance = VK_NULL_HANDLE;
+        application.apiVersion = VK_API_VERSION_1_3;
+        check(state->InstanceFunction<PFN_vkCreateInstance>("vkCreateInstance")(&create, nullptr, &state->instance), "vkCreateInstance");
+        state->deviceProc = state->InstanceFunction<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+        enumerate = state->InstanceFunction<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
+        check(enumerate(state->instance, &count, nullptr), "vkEnumeratePhysicalDevices");
+        APS5_LOG_OUT("Physical device count with Vulkan 1.3=%u", count);
+    }
+#endif
     std::vector<VkPhysicalDevice> devices(count);
     check(enumerate(state->instance, &count, devices.data()), "vkEnumeratePhysicalDevices");
     devices.resize(count);
