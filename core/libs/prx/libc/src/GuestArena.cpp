@@ -196,6 +196,12 @@ public:
         for (auto chunk = _lazyBase + (start - _lazyBase) / LazyChunk * LazyChunk; chunk < start + bytes; chunk += LazyChunk) {
             if (_lazyChunks.count(chunk) != 0) continue;
             const auto size = static_cast<std::size_t>(std::min<std::uintptr_t>(LazyChunk, _lazyEnd - chunk));
+            constexpr std::uintptr_t UnmappableStart = 0x0000000800000000ull;
+            if (chunk < SystemReservedEnd && chunk + size > UnmappableStart) {
+                std::fprintf(stderr, "guest arena: bloco 0x%llx na faixa sem memoria do PS5, deslocamento 0x%llx, %zu blocos ja reservados\n",
+                    static_cast<unsigned long long>(chunk), static_cast<unsigned long long>(chunk - _lazyBase), _lazyChunks.size());
+                throw std::runtime_error("lazy guest chunk in the unmappable PS5 range");
+            }
             if (WindowsMappings::Get().Reserve(reinterpret_cast<void*>(chunk), size) == nullptr) {
                 const auto error = GetLastError();
                 std::fprintf(stderr, "guest arena: janela preguicosa 0x%llx..0x%llx, hint 0x%llx, %zu blocos ja reservados\n",
@@ -660,13 +666,7 @@ private:
         const auto align = std::max(alignment, LazyChunk);
         if (_lazyBase == 0 && bytes <= HostCeiling - SystemReservedEnd) {
             const auto highest = (HostCeiling - bytes) / align * align;
-            const std::uintptr_t candidates[] = {
-                alignUp(std::max(hint, SystemReservedEnd), align),
-                highest - 32 * GiB,
-                highest - 36 * GiB,
-                highest - 28 * GiB,
-                highest - 24 * GiB,
-            };
+            const std::uintptr_t candidates[] = {alignUp(std::max(hint, SystemReservedEnd), align), alignUp(_end, align)};
             for (const auto candidate : candidates) {
                 const auto base = candidate / align * align;
                 if (base > highest || WindowsMappings::Get().Reserve(reinterpret_cast<void*>(base), LazyChunk) == nullptr) continue;
