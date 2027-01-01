@@ -201,6 +201,10 @@ public:
                 std::fprintf(stderr, "guest arena: janela preguicosa 0x%llx..0x%llx, hint 0x%llx, %zu blocos ja reservados\n",
                     static_cast<unsigned long long>(_lazyBase), static_cast<unsigned long long>(_lazyEnd),
                     static_cast<unsigned long long>(_lazyHint), _lazyChunks.size());
+                if (!_lazyChunks.empty()) {
+                    std::fprintf(stderr, "guest arena: blocos entre 0x%llx e 0x%llx\n",
+                        static_cast<unsigned long long>(*_lazyChunks.begin()), static_cast<unsigned long long>(*_lazyChunks.rbegin()));
+                }
                 std::fprintf(stderr, "guest arena: bloco preguicoso 0x%llx+0x%zx falhou, erro %lu (pedido 0x%llx+0x%zx)\n",
                     static_cast<unsigned long long>(chunk), size, static_cast<unsigned long>(error),
                     static_cast<unsigned long long>(start), bytes);
@@ -212,7 +216,7 @@ public:
         }
     }
 
-    std::vector<std::pair<std::uintptr_t, std::size_t>> MaterializedPieces(const void* pointer, std::size_t bytes) {
+    std::vector<std::pair<std::uintptr_t, std::size_t>> MaterializedPieces(const void* pointer, std::size_t bytes) const {
         const auto start = reinterpret_cast<std::uintptr_t>(pointer);
         const auto end = start + bytes;
         std::vector<std::pair<std::uintptr_t, std::size_t>> pieces;
@@ -654,20 +658,24 @@ private:
         constexpr std::uintptr_t Step = std::uintptr_t{4} << 30;
         constexpr std::size_t FreeAtStart = std::size_t{16} << 30;
         const auto align = std::max(alignment, LazyChunk);
-        if (_lazyBase == 0) {
-            for (auto base = alignUp(std::max(hint, SystemReservedEnd), align);
-                 base < ApplicationAreaEnd && bytes <= ApplicationAreaEnd - base; base = alignUp(base + Step, align)) {
+        constexpr std::uintptr_t HostCeiling = 0x0000009000000000ull;
+        if (_lazyBase == 0 && bytes <= HostCeiling - SystemReservedEnd) {
+            const auto highest = (HostCeiling - bytes) / align * align;
+            auto chosen = highest;
+            for (auto base = alignUp(std::max(hint, SystemReservedEnd), align); base <= highest; base = alignUp(base + Step, align)) {
                 MEMORY_BASIC_INFORMATION info{};
                 if (VirtualQuery(reinterpret_cast<const void*>(base), &info, sizeof(info)) == 0) break;
                 const auto freeEnd = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
                 if (info.State != MEM_FREE || freeEnd - base < FreeAtStart) continue;
-                _lazyBase = base;
-                _lazyHint = hint;
-                _lazyEnd = base + bytes;
-                _used.emplace(base, base + bytes);
-                std::fprintf(stderr, "guest arena: janela preguicosa 0x%llx+0x%zx\n", static_cast<unsigned long long>(base), bytes);
-                return reinterpret_cast<void*>(base);
+                chosen = base;
+                break;
             }
+            _lazyBase = chosen;
+            _lazyHint = hint;
+            _lazyEnd = chosen + bytes;
+            _used.emplace(chosen, chosen + bytes);
+            std::fprintf(stderr, "guest arena: janela preguicosa 0x%llx+0x%zx\n", static_cast<unsigned long long>(chosen), bytes);
+            return reinterpret_cast<void*>(chosen);
         }
         std::fprintf(stderr, "guest arena: sem janela preguicosa para 0x%zx, hint 0x%llx\n", bytes, static_cast<unsigned long long>(hint));
         throw std::runtime_error("guest address space arena exhausted (lazy window)");
@@ -698,7 +706,7 @@ private:
     std::uintptr_t _lazyBase = 0;
     std::uintptr_t _lazyEnd = 0;
     std::uintptr_t _lazyHint = 0;
-    std::mutex _lazyLock;
+    mutable std::mutex _lazyLock;
     std::set<std::uintptr_t> _lazyChunks;
 #endif
 
@@ -1161,7 +1169,11 @@ void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t byt
     };
     apply(begin, end);
     const auto [lazyBase, lazyEnd] = arena.LazyWindow();
-    apply(std::max(address, lazyBase), std::min(requestEnd, lazyEnd));
+    const auto lazyFirst = std::max(address, lazyBase);
+    const auto lazyLast = std::min(requestEnd, lazyEnd);
+    if (lazyFirst < lazyLast) {
+        for (const auto& [first, size] : arena.MaterializedPieces(reinterpret_cast<const void*>(lazyFirst), lazyLast - lazyFirst)) apply(first, first + size);
+    }
     noteAccess(reinterpret_cast<const void*>(address), bytes);
 }
 
