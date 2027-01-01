@@ -397,10 +397,18 @@ private:
             if (!_holes.empty() && _holes.back().second == begin) _holes.back().second = stop;
             else _holes.emplace_back(begin, stop);
         };
+        constexpr std::uintptr_t DriverWindowStart = 0x0000000200000000ull;
+        constexpr std::uintptr_t DriverWindowEnd = 0x0000000300000000ull;
         for (std::uintptr_t cursor = ArenaStart; cursor < end;) {
+            if (cursor >= DriverWindowStart && cursor < DriverWindowEnd) {
+                addHole(cursor, DriverWindowEnd);
+                cursor = DriverWindowEnd;
+                continue;
+            }
+            const auto limit = cursor < DriverWindowStart ? std::min(end, DriverWindowStart) : end;
             MEMORY_BASIC_INFORMATION info{};
             if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "query the guest arena range");
-            const auto regionEnd = std::min(end, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
+            const auto regionEnd = std::min(limit, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
             const auto first = info.State == MEM_FREE ? std::min(regionEnd, alignUp(cursor, granularity)) : regionEnd;
             const auto last = std::max(first, regionEnd & ~(granularity - 1));
             if (cursor < first) addHole(cursor, first);
