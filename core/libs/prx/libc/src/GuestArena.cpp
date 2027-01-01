@@ -198,6 +198,9 @@ public:
             const auto size = static_cast<std::size_t>(std::min<std::uintptr_t>(LazyChunk, _lazyEnd - chunk));
             if (WindowsMappings::Get().Reserve(reinterpret_cast<void*>(chunk), size) == nullptr) {
                 const auto error = GetLastError();
+                std::fprintf(stderr, "guest arena: janela preguicosa 0x%llx..0x%llx, hint 0x%llx, %zu blocos ja reservados\n",
+                    static_cast<unsigned long long>(_lazyBase), static_cast<unsigned long long>(_lazyEnd),
+                    static_cast<unsigned long long>(_lazyHint), _lazyChunks.size());
                 std::fprintf(stderr, "guest arena: bloco preguicoso 0x%llx+0x%zx falhou, erro %lu (pedido 0x%llx+0x%zx)\n",
                     static_cast<unsigned long long>(chunk), size, static_cast<unsigned long>(error),
                     static_cast<unsigned long long>(start), bytes);
@@ -659,6 +662,7 @@ private:
                 const auto freeEnd = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
                 if (info.State != MEM_FREE || freeEnd - base < FreeAtStart) continue;
                 _lazyBase = base;
+                _lazyHint = hint;
                 _lazyEnd = base + bytes;
                 _used.emplace(base, base + bytes);
                 std::fprintf(stderr, "guest arena: janela preguicosa 0x%llx+0x%zx\n", static_cast<unsigned long long>(base), bytes);
@@ -693,6 +697,7 @@ private:
 #ifdef _WIN32
     std::uintptr_t _lazyBase = 0;
     std::uintptr_t _lazyEnd = 0;
+    std::uintptr_t _lazyHint = 0;
     std::mutex _lazyLock;
     std::set<std::uintptr_t> _lazyChunks;
 #endif
