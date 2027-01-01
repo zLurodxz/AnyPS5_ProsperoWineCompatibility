@@ -655,27 +655,29 @@ private:
 
 #ifdef _WIN32
     void* ClaimLazyLocked(std::uintptr_t hint, std::size_t bytes, std::size_t alignment) {
-        constexpr std::uintptr_t Step = std::uintptr_t{4} << 30;
-        constexpr std::size_t FreeAtStart = std::size_t{16} << 30;
-        const auto align = std::max(alignment, LazyChunk);
+        constexpr std::uintptr_t GiB = std::uintptr_t{1} << 30;
         constexpr std::uintptr_t HostCeiling = 0x0000009000000000ull;
+        const auto align = std::max(alignment, LazyChunk);
         if (_lazyBase == 0 && bytes <= HostCeiling - SystemReservedEnd) {
             const auto highest = (HostCeiling - bytes) / align * align;
-            auto chosen = highest;
-            for (auto base = alignUp(std::max(hint, SystemReservedEnd), align); base <= highest; base = alignUp(base + Step, align)) {
-                MEMORY_BASIC_INFORMATION info{};
-                if (VirtualQuery(reinterpret_cast<const void*>(base), &info, sizeof(info)) == 0) break;
-                const auto freeEnd = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
-                if (info.State != MEM_FREE || freeEnd - base < FreeAtStart) continue;
-                chosen = base;
-                break;
+            const std::uintptr_t candidates[] = {
+                alignUp(std::max(hint, SystemReservedEnd), align),
+                highest - 32 * GiB,
+                highest - 36 * GiB,
+                highest - 28 * GiB,
+                highest - 24 * GiB,
+            };
+            for (const auto candidate : candidates) {
+                const auto base = candidate / align * align;
+                if (base > highest || WindowsMappings::Get().Reserve(reinterpret_cast<void*>(base), LazyChunk) == nullptr) continue;
+                _lazyBase = base;
+                _lazyHint = hint;
+                _lazyEnd = base + bytes;
+                _lazyChunks.insert(base);
+                _used.emplace(base, base + bytes);
+                std::fprintf(stderr, "guest arena: janela preguicosa 0x%llx+0x%zx\n", static_cast<unsigned long long>(base), bytes);
+                return reinterpret_cast<void*>(base);
             }
-            _lazyBase = chosen;
-            _lazyHint = hint;
-            _lazyEnd = chosen + bytes;
-            _used.emplace(chosen, chosen + bytes);
-            std::fprintf(stderr, "guest arena: janela preguicosa 0x%llx+0x%zx\n", static_cast<unsigned long long>(chosen), bytes);
-            return reinterpret_cast<void*>(chosen);
         }
         std::fprintf(stderr, "guest arena: sem janela preguicosa para 0x%zx, hint 0x%llx\n", bytes, static_cast<unsigned long long>(hint));
         throw std::runtime_error("guest address space arena exhausted (lazy window)");
